@@ -53,6 +53,15 @@ enum ReviewReason {
 
   /// Sodium exceeds 40,000 mg per 100 g (pure salt limit).
   sodiumTooHigh,
+
+  /// A value is negative (physically impossible).
+  negativeValue,
+
+  /// Printed calories differ significantly from 4/4/9 macro estimate.
+  caloriesMacroMismatch,
+
+  /// Extracted by optional AI fallback; must be verified by the user.
+  aiFallback,
 }
 
 /// A parsed nutrition field with value, unit, source row, and review flags.
@@ -63,6 +72,8 @@ class ParsedField {
   final bool needsReview;
   final ReviewReason? reviewReason;
   final String? reviewNote;
+  final bool isEdited;
+  final bool isCalculated;
 
   const ParsedField({
     required this.value,
@@ -71,6 +82,8 @@ class ParsedField {
     this.needsReview = false,
     this.reviewReason,
     this.reviewNote,
+    this.isEdited = false,
+    this.isCalculated = false,
   });
 
   ParsedField withReview({
@@ -84,12 +97,60 @@ class ParsedField {
       needsReview: true,
       reviewReason: reason,
       reviewNote: note,
+      isEdited: isEdited,
+      isCalculated: isCalculated,
+    );
+  }
+
+  /// Returns a copy with re-checkable validation flags cleared.
+  ParsedField clearValidation() {
+    return ParsedField(
+      value: value,
+      unit: unit,
+      source: source,
+      isEdited: isEdited,
+      isCalculated: isCalculated,
+    );
+  }
+
+  /// Serializes this field to a JSON map for local SQLite storage.
+  Map<String, dynamic> toJson() => {
+        'value': value,
+        'unit': unit,
+        'source': source,
+        'needsReview': needsReview,
+        'reviewReason': reviewReason?.name,
+        'reviewNote': reviewNote,
+        'isEdited': isEdited,
+      };
+
+  /// Reconstructs a [ParsedField] from a JSON map.
+  factory ParsedField.fromJson(Map<String, dynamic> json) {
+    final String? reasonName = json['reviewReason'] as String?;
+    ReviewReason? reason;
+    if (reasonName != null) {
+      for (final r in ReviewReason.values) {
+        if (r.name == reasonName) {
+          reason = r;
+          break;
+        }
+      }
+    }
+    return ParsedField(
+      value: json['value'] as String? ?? '',
+      unit: json['unit'] as String? ?? '',
+      source: json['source'] as String? ?? '',
+      needsReview: json['needsReview'] as bool? ?? false,
+      reviewReason: reason,
+      reviewNote: json['reviewNote'] as String?,
+      isEdited: json['isEdited'] as bool? ?? false,
     );
   }
 }
 
 /// All parsed fields extracted from a food label.
 class ParsedLabel {
+  final ParsedField? servingSize;
   final ParsedField? calories;
   final ParsedField? protein;
   final ParsedField? fat;
@@ -101,6 +162,7 @@ class ParsedLabel {
   final ParsedField? sodium;
 
   const ParsedLabel({
+    this.servingSize,
     this.calories,
     this.protein,
     this.fat,
@@ -111,6 +173,56 @@ class ParsedLabel {
     this.fibre,
     this.sodium,
   });
+
+  /// Counts how many fields currently require user review.
+  int get reviewCount => [
+        servingSize,
+        calories,
+        protein,
+        fat,
+        saturatedFat,
+        transFat,
+        carbohydrates,
+        sugars,
+        fibre,
+        sodium,
+      ].where((f) => f != null && f.needsReview).length;
+
+  /// Serializes all parsed fields to a JSON map.
+  Map<String, dynamic> toJson() => {
+        'servingSize': servingSize?.toJson(),
+        'calories': calories?.toJson(),
+        'protein': protein?.toJson(),
+        'fat': fat?.toJson(),
+        'saturatedFat': saturatedFat?.toJson(),
+        'transFat': transFat?.toJson(),
+        'carbohydrates': carbohydrates?.toJson(),
+        'sugars': sugars?.toJson(),
+        'fibre': fibre?.toJson(),
+        'sodium': sodium?.toJson(),
+      };
+
+  /// Reconstructs a [ParsedLabel] from a JSON map.
+  factory ParsedLabel.fromJson(Map<String, dynamic> json) {
+    ParsedField? readField(String key) {
+      final raw = json[key];
+      if (raw is Map<String, dynamic>) return ParsedField.fromJson(raw);
+      return null;
+    }
+
+    return ParsedLabel(
+      servingSize: readField('servingSize'),
+      calories: readField('calories'),
+      protein: readField('protein'),
+      fat: readField('fat'),
+      saturatedFat: readField('saturatedFat'),
+      transFat: readField('transFat'),
+      carbohydrates: readField('carbohydrates'),
+      sugars: readField('sugars'),
+      fibre: readField('fibre'),
+      sodium: readField('sodium'),
+    );
+  }
 }
 
 /// Internal helper for a word element with bounding box metrics.
@@ -231,28 +343,87 @@ List<LabelRow> rebuildRows(RecognizedText recognizedText) {
 
 /// Parses nutrition values from rebuilt rows and applies validation checks.
 ParsedLabel parseLabel(List<LabelRow> rows) {
-  ParsedField? calories = _parseEnergy(rows);
-  ParsedField? protein = _parseProtein(rows);
-  ParsedField? fat = _parseFat(rows);
-  ParsedField? saturatedFat = _parseSaturatedFat(rows);
-  ParsedField? transFat = _parseTransFat(rows);
-  ParsedField? carbs = _parseCarbs(rows);
-  ParsedField? sugars = _parseSugars(rows);
-  ParsedField? fibre = _parseFibre(rows);
-  ParsedField? sodium = _parseSodium(rows);
+  final raw = ParsedLabel(
+    servingSize: _parseServingSize(rows),
+    calories: _parseEnergy(rows),
+    protein: _parseProtein(rows),
+    fat: _parseFat(rows),
+    saturatedFat: _parseSaturatedFat(rows),
+    transFat: _parseTransFat(rows),
+    carbohydrates: _parseCarbs(rows),
+    sugars: _parseSugars(rows),
+    fibre: _parseFibre(rows),
+    sodium: _parseSodium(rows),
+  );
+  return validateParsedLabel(raw);
+}
 
-  // Range validation: macronutrients per 100g must be <= 100g
-  if (protein != null) protein = _validatePerHundredG(protein, 'Protein');
-  if (fat != null) fat = _validatePerHundredG(fat, 'Total Fat');
-  if (saturatedFat != null) saturatedFat = _validatePerHundredG(saturatedFat, 'Saturated Fat');
-  if (transFat != null) transFat = _validatePerHundredG(transFat, 'Trans Fat');
-  if (carbs != null) carbs = _validatePerHundredG(carbs, 'Carbohydrates');
-  if (sugars != null) sugars = _validatePerHundredG(sugars, 'Total Sugars');
-  if (fibre != null) fibre = _validatePerHundredG(fibre, 'Dietary Fibre');
+/// Re-runs all validation checks on [label] (used after OCR and after user edits).
+/// Never silently fixes values — only flags anomalies with "needs review".
+ParsedLabel validateParsedLabel(ParsedLabel label) {
+  ParsedField? resetIfRecheckable(ParsedField? f) {
+    if (f == null) return null;
+    // Preserve kJ/kcal mismatch or AI fallback flag until the user edits/confirms.
+    if (!f.isEdited &&
+        (f.reviewReason == ReviewReason.kjKcalMismatch ||
+            f.reviewReason == ReviewReason.aiFallback)) {
+      return f;
+    }
+    return f.clearValidation();
+  }
 
-  // Check: Saturated fat must be <= total fat
-  if (saturatedFat != null && fat != null) {
-    final satVal = _numericVal(saturatedFat.value);
+  ParsedField? servingSize = resetIfRecheckable(label.servingSize);
+  ParsedField? calories = resetIfRecheckable(label.calories);
+  ParsedField? protein = resetIfRecheckable(label.protein);
+  ParsedField? fat = resetIfRecheckable(label.fat);
+  ParsedField? saturatedFat = resetIfRecheckable(label.saturatedFat);
+  ParsedField? transFat = resetIfRecheckable(label.transFat);
+  ParsedField? carbs = resetIfRecheckable(label.carbohydrates);
+  ParsedField? sugars = resetIfRecheckable(label.sugars);
+  ParsedField? fibre = resetIfRecheckable(label.fibre);
+  ParsedField? sodium = resetIfRecheckable(label.sodium);
+
+  // Check 1: No negative values
+  if (servingSize != null) servingSize = _validateNonNegative(servingSize, 'Serving Size');
+  if (calories != null) calories = _validateNonNegative(calories, 'Calories');
+  if (protein != null) protein = _validateNonNegative(protein, 'Protein');
+  if (fat != null) fat = _validateNonNegative(fat, 'Total Fat');
+  if (saturatedFat != null) saturatedFat = _validateNonNegative(saturatedFat, 'Saturated Fat');
+  if (transFat != null) transFat = _validateNonNegative(transFat, 'Trans Fat');
+  if (carbs != null) carbs = _validateNonNegative(carbs, 'Carbohydrates');
+  if (sugars != null) sugars = _validateNonNegative(sugars, 'Total Sugars');
+  if (fibre != null) fibre = _validateNonNegative(fibre, 'Dietary Fibre');
+  if (sodium != null) sodium = _validateNonNegative(sodium, 'Sodium');
+
+  bool canApplyStricterCheck(ParsedField? f) =>
+      f != null && (!f.needsReview || f.reviewReason == ReviewReason.aiFallback);
+
+  // Check 2: Range validation (macronutrients per 100g must be <= 100g)
+  if (canApplyStricterCheck(protein)) {
+    protein = _validatePerHundredG(protein!, 'Protein');
+  }
+  if (canApplyStricterCheck(fat)) {
+    fat = _validatePerHundredG(fat!, 'Total Fat');
+  }
+  if (canApplyStricterCheck(saturatedFat)) {
+    saturatedFat = _validatePerHundredG(saturatedFat!, 'Saturated Fat');
+  }
+  if (canApplyStricterCheck(transFat)) {
+    transFat = _validatePerHundredG(transFat!, 'Trans Fat');
+  }
+  if (canApplyStricterCheck(carbs)) {
+    carbs = _validatePerHundredG(carbs!, 'Carbohydrates');
+  }
+  if (canApplyStricterCheck(sugars)) {
+    sugars = _validatePerHundredG(sugars!, 'Total Sugars');
+  }
+  if (canApplyStricterCheck(fibre)) {
+    fibre = _validatePerHundredG(fibre!, 'Dietary Fibre');
+  }
+
+  // Check 3: Saturated fat must be <= total fat
+  if (canApplyStricterCheck(saturatedFat) && fat != null) {
+    final satVal = _numericVal(saturatedFat!.value);
     final totalFatVal = _numericVal(fat.value);
     if (satVal != null && totalFatVal != null && satVal > totalFatVal) {
       saturatedFat = saturatedFat.withReview(
@@ -263,9 +434,9 @@ ParsedLabel parseLabel(List<LabelRow> rows) {
     }
   }
 
-  // Check: Sugars must be <= carbohydrates
-  if (sugars != null && carbs != null) {
-    final sugarsVal = _numericVal(sugars.value);
+  // Check 4: Sugars must be <= carbohydrates
+  if (canApplyStricterCheck(sugars) && carbs != null) {
+    final sugarsVal = _numericVal(sugars!.value);
     final carbsVal = _numericVal(carbs.value);
     if (sugarsVal != null && carbsVal != null && sugarsVal > carbsVal) {
       sugars = sugars.withReview(
@@ -276,9 +447,9 @@ ParsedLabel parseLabel(List<LabelRow> rows) {
     }
   }
 
-  // Check: Sodium per 100 g must be <= 40,000 mg (pure salt limit is ~39,340 mg)
-  if (sodium != null) {
-    final sodVal = _numericVal(sodium.value);
+  // Check 5: Sodium per 100 g must be <= 40,000 mg (pure salt limit is ~39,340 mg)
+  if (canApplyStricterCheck(sodium)) {
+    final sodVal = _numericVal(sodium!.value);
     if (sodVal != null) {
       final double inMg = sodium.unit.toLowerCase() == 'g' ? sodVal * 1000.0 : sodVal;
       if (inMg > 40000.0) {
@@ -291,7 +462,31 @@ ParsedLabel parseLabel(List<LabelRow> rows) {
     }
   }
 
+  // Check 6: Calories vs macros (4 kcal/g protein, 4 kcal/g carbs, 9 kcal/g fat)
+  if (canApplyStricterCheck(calories) &&
+      protein != null &&
+      carbs != null &&
+      fat != null) {
+    final kcal = _numericVal(calories!.value);
+    final p = _numericVal(protein.value);
+    final c = _numericVal(carbs.value);
+    final f = _numericVal(fat.value);
+    if (kcal != null && p != null && c != null && f != null && p >= 0 && c >= 0 && f >= 0) {
+      final double expectedKcal = (p * 4.0) + (c * 4.0) + (f * 9.0);
+      final double diff = (expectedKcal - kcal).abs();
+      final double denom = expectedKcal > kcal ? expectedKcal : kcal;
+      if (diff > 25.0 && denom > 0 && (diff / denom) > 0.20) {
+        calories = calories.withReview(
+          reason: ReviewReason.caloriesMacroMismatch,
+          note: 'Calories (${calories.value} kcal) differs from 4/4/9 macro estimate '
+              '(${expectedKcal.toStringAsFixed(0)} kcal). Check Energy, Protein, Carbs, or Fat.',
+        );
+      }
+    }
+  }
+
   return ParsedLabel(
+    servingSize: servingSize,
     calories: calories,
     protein: protein,
     fat: fat,
@@ -308,6 +503,18 @@ ParsedLabel parseLabel(List<LabelRow> rows) {
 double? _numericVal(String valStr) {
   final clean = valStr.replaceAll(RegExp(r'[<>\s]'), '');
   return double.tryParse(clean);
+}
+
+/// Validates that a field is not negative.
+ParsedField _validateNonNegative(ParsedField field, String nutrientName) {
+  final double? val = _numericVal(field.value);
+  if (val != null && val < 0) {
+    return field.withReview(
+      reason: ReviewReason.negativeValue,
+      note: '$nutrientName (${field.value} ${field.unit}) cannot be negative.',
+    );
+  }
+  return field;
 }
 
 /// Validates that a nutrient per 100 g does not exceed 100 g.
@@ -682,4 +889,72 @@ ParsedField? _parseSodium(List<LabelRow> rows) {
     );
   }
   return null;
+}
+
+final RegExp _servingSizeKeywordRe = RegExp(
+  r'\b(serving\s*size|serve\s*size|per\s*serve|portion\s*size|sering\s*size)\b',
+  caseSensitive: false,
+);
+
+/// Extracts serving size (e.g. "30 g", "200 ml") from the serving-size row.
+ParsedField? _parseServingSize(List<LabelRow> rows) {
+  for (final row in rows) {
+    final norm = _normalise(row.text);
+    final match = _servingSizeKeywordRe.firstMatch(norm);
+    if (match == null) continue;
+
+    final after = norm.substring(match.end);
+    final m = RegExp(
+      r'(?<num>\d+(?:\.\d+)?)\s*(?<unit>g|ml)\b',
+      caseSensitive: false,
+    ).firstMatch(after);
+    if (m == null) continue;
+
+    final num = m.namedGroup('num') ?? '';
+    final unit = (m.namedGroup('unit') ?? 'g').toLowerCase();
+    if (num.isEmpty) continue;
+
+    return ParsedField(
+      value: num,
+      unit: unit,
+      source: row.text,
+    );
+  }
+  return null;
+}
+
+/// Scales a per-100 g [per100g] field to match [servingSize] (in g or ml).
+/// Marks the returned value with [ParsedField.isCalculated] = true.
+ParsedField? scaleFieldForServing(
+  ParsedField? per100g,
+  ParsedField? servingSize,
+) {
+  if (per100g == null || servingSize == null) return null;
+  final double? servingAmt = _numericVal(servingSize.value);
+  if (servingAmt == null || servingAmt <= 0) return null;
+  final String srvUnit = servingSize.unit.toLowerCase();
+  if (srvUnit != 'g' && srvUnit != 'ml') return null;
+
+  final String trimmed = per100g.value.trim();
+  final bool hasLt = trimmed.startsWith('<');
+  final double? baseVal = _numericVal(trimmed);
+  if (baseVal == null) return null;
+
+  final double scaled = baseVal * (servingAmt / 100.0);
+  final String formatted = scaled == scaled.roundToDouble()
+      ? scaled.toInt().toString()
+      : scaled < 10
+          ? scaled.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')
+          : scaled.toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+
+  return ParsedField(
+    value: '${hasLt ? '<' : ''}$formatted',
+    unit: per100g.unit,
+    source: 'Calculated from ${per100g.value} ${per100g.unit}/100g × $servingAmt $srvUnit',
+    needsReview: per100g.needsReview,
+    reviewReason: per100g.reviewReason,
+    reviewNote: per100g.reviewNote,
+    isEdited: per100g.isEdited,
+    isCalculated: true,
+  );
 }

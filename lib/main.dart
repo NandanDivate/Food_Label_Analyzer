@@ -1,924 +1,2128 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // FILE: lib/main.dart
 //
-// Build steps implemented here:
-//   Step 1 – App skeleton (MaterialApp + HomeScreen)
-//   Step 2 – Image picker (camera + gallery buttons, show image on screen)
-//   Step 3 – On-device OCR with ML Kit (Analyze button, raw text + block count)
-//   Step 4 – Row rebuilding from bounding boxes + parsing calories & protein
+// PURPOSE:
+//   Material 3 entry point, local demo auth gate, Scan & History tabs,
+//   image picker/cropper, ML Kit OCR, collapsible result sections, editable
+//   nutrition cards, observations, verdict card, allergens, and collapsed Debug.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// 'dart:io' gives us the File class, which represents a file on disk.
-// We need it to display the image the user picked.
 import 'dart:io';
 
-// Flutter's material design widgets (buttons, scaffold, app bar, etc.)
 import 'package:flutter/material.dart';
-
-// image_picker is the package we added to pubspec.yaml.
-// ImagePicker  – the class that opens camera / gallery
-// ImageSource  – an enum: ImageSource.camera  or  ImageSource.gallery
-// XFile        – a cross-platform file reference returned after picking
+import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
 
-// image_cropper lets the user crop the photo directly to the nutrition table
-import 'package:image_cropper/image_cropper.dart';
-
-// google_mlkit_text_recognition is the package we added to pubspec.yaml.
-// TextRecognizer  - the main object that runs OCR on an image
-// InputImage      - wraps the image file into a format ML Kit understands
-// RecognizedText  - the result; contains a list of TextBlock objects
-// TextBlock       - one coherent block of text (e.g. a column or section)
-import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
-
-// label_parser.dart is our own file (in lib/).
-// It provides:
-//   rebuildRows()  – groups OCR words by y-position into horizontal rows
-//   parseLabel()   – searches rows for calorie and protein values
-//   LabelRow       – data class: one rebuilt row of text
-//   ParsedLabel    – data class: holds the two parsed fields
+import 'barcode_lookup.dart';
+import 'compare_screen.dart';
+import 'gemini_fallback.dart';
+import 'history_db.dart';
+import 'ingredient_analyzer.dart';
 import 'label_parser.dart';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ENTRY POINT
-// ─────────────────────────────────────────────────────────────────────────────
+import 'login_screen.dart';
+import 'nutrition_rules.dart';
+import 'theme.dart';
 
 void main() {
-  // runApp() inflates the widget tree and attaches it to the screen.
   runApp(const FoodLabelAnalyzerApp());
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ROOT WIDGET  (StatelessWidget – has no changing data of its own)
-// ─────────────────────────────────────────────────────────────────────────────
-
 class FoodLabelAnalyzerApp extends StatelessWidget {
-  const FoodLabelAnalyzerApp({super.key});
+  final ThemeMode themeMode;
+
+  const FoodLabelAnalyzerApp({
+    super.key,
+    this.themeMode = ThemeMode.system,
+  });
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      // Title shown in the Android task switcher
       title: 'Food Label Analyzer',
-
-      // Hides the red "DEBUG" banner in the top-right corner
       debugShowCheckedModeBanner: false,
-
-      // App-wide colour theme built around teal
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.teal,
-          brightness: Brightness.light,
-        ),
-        useMaterial3: true,
-      ),
-
-      // The first screen the user sees
-      home: const HomeScreen(),
+      theme: AppTheme.light(),
+      darkTheme: AppTheme.dark(),
+      themeMode: themeMode,
+      home: const _AuthGate(),
     );
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// HOME SCREEN  (StatefulWidget – holds the picked image, which can change)
-//
-// StatefulWidget is used here because the screen needs to remember the image
-// the user picked and redraw itself when a new image arrives.
-// ─────────────────────────────────────────────────────────────────────────────
+class _AuthGate extends StatefulWidget {
+  const _AuthGate();
+
+  @override
+  State<_AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<_AuthGate> {
+  String? _activeUser;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _restoreSession();
+  }
+
+  Future<void> _restoreSession() async {
+    try {
+      final user = await HistoryDb.instance.getActiveDemoUser();
+      if (mounted) {
+        setState(() {
+          _activeUser = user;
+          _loading = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _logout() async {
+    try {
+      await HistoryDb.instance.setActiveDemoUser(null);
+    } catch (_) {}
+    if (mounted) setState(() => _activeUser = null);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (_activeUser == null) {
+      return LoginScreen(
+        onAuthenticated: (username) => setState(() => _activeUser = username),
+      );
+    }
+    return HomeScreen(username: _activeUser!, onLogout: _logout);
+  }
+}
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  final String username;
+  final VoidCallback? onLogout;
 
-  // createState() links this widget to its mutable state object.
+  const HomeScreen({
+    super.key,
+    this.username = 'Guest',
+    this.onLogout,
+  });
+
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-// The underscore (_) makes _HomeScreenState private to this file.
 class _HomeScreenState extends State<HomeScreen> {
-  // ── State variables ──────────────────────────────────────────────────────
+  int _selectedNavIndex = 0;
 
-  // _pickedImage holds the file path of the image the user chose.
-  // It starts as null (no image chosen yet).
   File? _pickedImage;
-
-  // _isLoading is true while we are waiting for the picker to return.
-  // We use it to show a spinner so the UI does not feel frozen.
   bool _isLoading = false;
-
-  // _rawOcrText stores everything ML Kit found in the image as one string.
-  // It is null before the user taps Analyze.
-  String? _rawOcrText;
-
-  // _blockCount tells us how many separate text blocks ML Kit detected.
-  // A "block" is one coherent section of text (e.g. a column on the label).
-  int _blockCount = 0;
-
-  // _isAnalyzing is true only while OCR is running.
   bool _isAnalyzing = false;
 
-  // _rebuiltRows holds the output of rebuildRows():
-  // one LabelRow per horizontal line in the label, sorted top-to-bottom.
-  // It is empty before the user taps Analyze.
+  String? _rawOcrText;
+  int _blockCount = 0;
   List<LabelRow> _rebuiltRows = [];
-
-  // _parsed holds the two parsed fields (calories, protein).
-  // It is null before Analyze runs.
   ParsedLabel? _parsed;
+  IngredientAnalysis? _ingredientAnalysis;
+  bool _showPerServing = false;
 
-  // ImagePicker is the object from the image_picker package that
-  // actually opens the camera or gallery dialog.
+  List<ScanRecord> _history = [];
+  int? _activeScanId;
+  String? _activeProductName;
+  DateTime? _activeCreatedAt;
+  bool _isRunningAi = false;
+  String? _geminiApiKey;
+
   final ImagePicker _picker = ImagePicker();
-
-  // TextRecognizer is the ML Kit object that reads text from an image.
-  // Script.latin means it will recognise Latin-alphabet text (English, etc.).
-  // Created once and reused - creating it is slightly expensive.
   final TextRecognizer _textRecognizer =
       TextRecognizer(script: TextRecognitionScript.latin);
+  final BarcodeScanner _barcodeScanner = BarcodeScanner();
 
-  // ── Core method ──────────────────────────────────────────────────────────
+  @override
+  void initState() {
+    super.initState();
+    _loadHistory();
+  }
 
-  /// Opens either the camera or the gallery depending on [source].
-  ///
-  /// [source] is either ImageSource.camera or ImageSource.gallery.
+  Future<void> _loadHistory() async {
+    try {
+      final scans = await HistoryDb.instance.getAllScans();
+      final key = await HistoryDb.instance.getGeminiApiKey();
+      if (mounted) {
+        setState(() {
+          _history = scans;
+          _geminiApiKey = key;
+        });
+      }
+    } catch (_) {
+      // Ignore in widget tests where platform SQLite channel is unavailable.
+    }
+  }
+
   Future<void> _pickImage(ImageSource source) async {
-    // Show the loading spinner while waiting for the user to pick.
+    final scheme = Theme.of(context).colorScheme;
     setState(() => _isLoading = true);
 
     try {
-      // pickImage() opens the camera / gallery.
-      // imageQuality: 85 slightly compresses the image to save memory.
-      // It returns null if the user cancels without picking anything.
       final XFile? pickedFile = await _picker.pickImage(
         source: source,
         imageQuality: 85,
       );
-
-      // If the user cancelled picking, do nothing.
       if (pickedFile == null) return;
 
-      // Open cropping screen so the user can crop to the nutrition table
       final CroppedFile? croppedFile = await ImageCropper().cropImage(
         sourcePath: pickedFile.path,
         uiSettings: [
           AndroidUiSettings(
             toolbarTitle: 'Crop Nutrition Table',
-            toolbarColor: Colors.teal,
-            toolbarWidgetColor: Colors.white,
+            toolbarColor: scheme.primary,
+            toolbarWidgetColor: scheme.onPrimary,
             initAspectRatio: CropAspectRatioPreset.original,
             lockAspectRatio: false,
           ),
-          IOSUiSettings(
-            title: 'Crop Nutrition Table',
-          ),
+          IOSUiSettings(title: 'Crop Nutrition Table'),
         ],
       );
-
-      // If user cancelled cropping, do nothing
       if (croppedFile == null) return;
 
-      // Update state with cropped image only and reset previous OCR results
       setState(() {
         _pickedImage = File(croppedFile.path);
         _rawOcrText = null;
         _blockCount = 0;
         _rebuiltRows = [];
         _parsed = null;
+        _ingredientAnalysis = null;
+        _showPerServing = false;
+        _activeScanId = null;
+        _activeProductName = null;
+        _activeCreatedAt = null;
       });
     } catch (e) {
-      // If something goes wrong (e.g. camera permission denied),
-      // show a snackbar with the error message instead of crashing.
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Could not pick image: $e'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+      if (mounted) _showErrorSnack('Could not pick image: $e');
     } finally {
-      // Always hide the spinner when done, even if an error occurred.
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
-  // ── OCR method ───────────────────────────────────────────────────────────
-
-  /// Runs ML Kit OCR on [_pickedImage], rebuilds rows, parses nutrition values.
   Future<void> _runOcr() async {
-    // Guard: do nothing if there is no image yet.
     if (_pickedImage == null) return;
 
-    // Clear previous results and show the spinner.
     setState(() {
-      _isAnalyzing  = true;
-      _rawOcrText   = null;
-      _blockCount   = 0;
-      _rebuiltRows  = [];
-      _parsed       = null;
+      _isAnalyzing = true;
+      _rawOcrText = null;
+      _blockCount = 0;
+      _rebuiltRows = [];
+      _parsed = null;
+      _ingredientAnalysis = null;
+      _showPerServing = false;
+      _activeScanId = null;
+      _activeProductName = null;
+      _activeCreatedAt = null;
     });
 
     try {
-      // ── Step 3 work: run ML Kit OCR ─────────────────────────────────────
+      final inputImage = InputImage.fromFile(_pickedImage!);
+      final recognizedText = await _textRecognizer.processImage(inputImage);
+      final String combined =
+          recognizedText.blocks.map((block) => block.text).join('\n\n');
 
-      // InputImage.fromFile() converts our File into the format ML Kit expects.
-      final InputImage inputImage = InputImage.fromFile(_pickedImage!);
-
-      // processImage() does the actual OCR.  'await' pauses until it is done.
-      final RecognizedText recognizedText =
-          await _textRecognizer.processImage(inputImage);
-
-      // Join all block texts to show the raw OCR dump (Step 3 display).
-      final String combined = recognizedText.blocks
-          .map((block) => block.text)
-          .join('\n\n');
-
-      // ── Step 4 work: rebuild rows + parse ───────────────────────────────
-
-      // rebuildRows() groups every OCR word by its y-position bounding box
-      // and sorts them left-to-right within each row.
-      // We pass the full RecognizedText so it can iterate TextElements.
       final List<LabelRow> rows = rebuildRows(recognizedText);
-
-      // parseLabel() runs regex patterns over the rebuilt rows.
-      // It returns null for any field it cannot positively identify.
       final ParsedLabel parsed = parseLabel(rows);
+      final String ocrDump =
+          combined.isEmpty ? '(No text detected)' : combined;
 
-      // Store everything in state so build() can display it.
       setState(() {
-        _rawOcrText  = combined.isEmpty ? '(No text detected)' : combined;
-        _blockCount  = recognizedText.blocks.length;
+        _rawOcrText = ocrDump;
+        _blockCount = recognizedText.blocks.length;
         _rebuiltRows = rows;
-        _parsed      = parsed;
+        _parsed = parsed;
+        _ingredientAnalysis = analyzeIngredients(ocrDump);
       });
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('OCR failed: $e'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+      if (mounted) _showErrorSnack('OCR failed: $e');
     } finally {
       if (mounted) setState(() => _isAnalyzing = false);
     }
   }
 
-  // ── Helper: builds the OCR result widgets ────────────────────────────────
+  Future<void> _scanIngredientsPhoto() async {
+    final scheme = Theme.of(context).colorScheme;
+    final ImageSource? source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Camera (Ingredients)'),
+              onTap: () => Navigator.of(ctx).pop(ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Gallery (Ingredients)'),
+              onTap: () => Navigator.of(ctx).pop(ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null) return;
 
-  /// Returns a list of widgets that display the raw OCR text and block count.
-  /// Called from build() only when _rawOcrText is not null.
-  List<Widget> _buildOcrResultWidgets() {
-    // Check if none of calories, protein, fat, or carbs were found
-    final bool noCoreNutritionFound = _parsed != null &&
-        _parsed!.calories == null &&
-        _parsed!.protein == null &&
-        _parsed!.fat == null &&
-        _parsed!.carbohydrates == null;
+    try {
+      final XFile? picked =
+          await _picker.pickImage(source: source, imageQuality: 85);
+      if (picked == null) return;
+
+      final CroppedFile? cropped = await ImageCropper().cropImage(
+        sourcePath: picked.path,
+        uiSettings: [
+          AndroidUiSettings(
+            toolbarTitle: 'Crop Ingredients List',
+            toolbarColor: scheme.primary,
+            toolbarWidgetColor: scheme.onPrimary,
+            initAspectRatio: CropAspectRatioPreset.original,
+            lockAspectRatio: false,
+          ),
+          IOSUiSettings(title: 'Crop Ingredients List'),
+        ],
+      );
+      if (cropped == null) return;
+
+      final recognized = await _textRecognizer
+          .processImage(InputImage.fromFile(File(cropped.path)));
+      final text = recognized.blocks.map((b) => b.text).join('\n').trim();
+      if (!mounted) return;
+      setState(() => _ingredientAnalysis = analyzeIngredients(text));
+    } catch (e) {
+      if (mounted) _showErrorSnack('Could not scan ingredients: $e');
+    }
+  }
+
+  Future<bool> _configureGeminiKey() async {
+    final String? entered = await showDialog<String>(
+      context: context,
+      builder: (_) => _PromptDialog(
+        title: 'Gemini API Key (Local Only)',
+        initialValue: _geminiApiKey ?? '',
+        labelText: 'API Key',
+        hintText: 'Paste key from aistudio.google.com (leave blank to clear)',
+        helperFooter:
+            'Stored locally on-device. Used only when you tap Gemini Fallback.',
+      ),
+    );
+    if (entered == null) return false;
+
+    await HistoryDb.instance.setGeminiApiKey(entered);
+    final saved = await HistoryDb.instance.getGeminiApiKey();
+    if (mounted) {
+      setState(() => _geminiApiKey = saved);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            saved == null
+                ? 'Gemini API key cleared'
+                : 'Gemini API key saved locally',
+          ),
+        ),
+      );
+    }
+    return saved != null;
+  }
+
+  Future<void> _runGeminiFallback() async {
+    if (_pickedImage == null || _parsed == null || _rawOcrText == null) return;
+
+    if (_geminiApiKey == null) {
+      final hasKey = await _configureGeminiKey();
+      if (!hasKey || _geminiApiKey == null) return;
+    }
+
+    setState(() => _isRunningAi = true);
+    try {
+      final result = await runGeminiFallback(
+        apiKey: _geminiApiKey!,
+        croppedImage: _pickedImage!,
+        rawOcrText: _rawOcrText!,
+        existing: _parsed!,
+      );
+      if (!mounted) return;
+      setState(() => _parsed = result.merged);
+
+      if (_activeScanId != null) {
+        await HistoryDb.instance.updateScan(
+          ScanRecord(
+            id: _activeScanId,
+            productName: _activeProductName ?? 'Scanned Label',
+            createdAt: _activeCreatedAt ?? DateTime.now(),
+            rawOcrText: _rawOcrText!,
+            imagePath: _pickedImage?.path,
+            parsed: result.merged,
+          ),
+        );
+        await _loadHistory();
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result.fieldsAdded > 0
+                  ? 'Gemini filled ${result.fieldsAdded} missing field(s) — marked NEEDS REVIEW.'
+                  : 'Gemini found no additional readable per-100 g values.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) _showErrorSnack('$e');
+    } finally {
+      if (mounted) setState(() => _isRunningAi = false);
+    }
+  }
+
+  Future<void> _saveCurrentScan() async {
+    if (_parsed == null || _rawOcrText == null) return;
+
+    final String? enteredName = await showDialog<String>(
+      context: context,
+      builder: (_) => _PromptDialog(
+        title: _activeScanId == null ? 'Save Scan' : 'Update Saved Scan',
+        initialValue: _activeProductName ?? '',
+        labelText: 'Product name',
+        hintText: 'e.g. Britannia Marie Gold',
+        textCapitalization: TextCapitalization.words,
+      ),
+    );
+    if (enteredName == null) return;
+
+    final String name = enteredName.isEmpty ? 'Scanned Label' : enteredName;
+    final DateTime createdAt = _activeCreatedAt ?? DateTime.now();
+    final record = ScanRecord(
+      id: _activeScanId,
+      productName: name,
+      createdAt: createdAt,
+      rawOcrText: _rawOcrText!,
+      imagePath: _pickedImage?.path,
+      parsed: _parsed!,
+    );
+
+    if (_activeScanId == null) {
+      final newId = await HistoryDb.instance.insertScan(record);
+      setState(() {
+        _activeScanId = newId;
+        _activeProductName = name;
+        _activeCreatedAt = createdAt;
+      });
+    } else {
+      await HistoryDb.instance.updateScan(record);
+      setState(() => _activeProductName = name);
+    }
+
+    await _loadHistory();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved "$name" to local history')),
+      );
+    }
+  }
+
+  void _loadHistoryRecord(ScanRecord record) {
+    File? loadedImage;
+    if (record.imagePath != null) {
+      final f = File(record.imagePath!);
+      if (f.existsSync()) loadedImage = f;
+    }
+
+    setState(() {
+      _pickedImage = loadedImage;
+      _rawOcrText = record.rawOcrText;
+      _blockCount = 0;
+      _rebuiltRows = [];
+      _parsed = record.parsed;
+      _ingredientAnalysis = analyzeIngredients(record.rawOcrText);
+      _activeScanId = record.id;
+      _activeProductName = record.productName;
+      _activeCreatedAt = record.createdAt;
+      _selectedNavIndex = 0;
+    });
+  }
+
+  Future<void> _deleteHistoryRecord(ScanRecord record) async {
+    if (record.id == null) return;
+    await HistoryDb.instance.deleteScan(record.id!);
+    if (_activeScanId == record.id) {
+      setState(() {
+        _activeScanId = null;
+        _activeProductName = null;
+        _activeCreatedAt = null;
+      });
+    }
+    await _loadHistory();
+  }
+
+  Future<void> _editField({
+    required String label,
+    required String defaultUnit,
+    required ParsedField? current,
+    required ParsedLabel Function(ParsedField? updated) applyEdit,
+  }) async {
+    final String? savedValue = await showDialog<String>(
+      context: context,
+      builder: (_) => _PromptDialog(
+        title: 'Edit $label',
+        initialValue: current?.value ?? '',
+        labelText: 'Value per 100 g ($defaultUnit)',
+        hintText: 'e.g. 12.5 or <0.1 (leave blank to clear)',
+        keyboardType: const TextInputType.numberWithOptions(
+          decimal: true,
+          signed: true,
+        ),
+        helperFooter: current != null && current.source.isNotEmpty
+            ? 'Source: "${current.source}"'
+            : null,
+        validator: (raw) {
+          if (raw.isEmpty) return null;
+          final cleaned = raw.replaceFirst(RegExp(r'^<\s*'), '');
+          if (double.tryParse(cleaned) == null) {
+            return 'Enter a valid number (e.g. 12.5 or <0.1)';
+          }
+          return null;
+        },
+      ),
+    );
+    if (savedValue == null) return;
+
+    final ParsedField? nextField = savedValue.isEmpty
+        ? null
+        : ParsedField(
+            value: savedValue,
+            unit: current?.unit ?? defaultUnit,
+            source: current?.source ?? 'Manual entry',
+            isEdited: true,
+          );
+
+    final revalidated = validateParsedLabel(applyEdit(nextField));
+    setState(() => _parsed = revalidated);
+
+    if (_activeScanId != null && _rawOcrText != null) {
+      await HistoryDb.instance.updateScan(
+        ScanRecord(
+          id: _activeScanId,
+          productName: _activeProductName ?? 'Scanned Label',
+          createdAt: _activeCreatedAt ?? DateTime.now(),
+          rawOcrText: _rawOcrText!,
+          imagePath: _pickedImage?.path,
+          parsed: revalidated,
+        ),
+      );
+      await _loadHistory();
+    }
+  }
+
+  /// Scans a barcode photo via ML Kit (or accepts manual barcode entry) and
+  /// looks up per-100 g nutrition facts on Open Food Facts.
+  Future<void> _scanBarcode() async {
+    final String? action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Camera (Barcode Photo)'),
+              onTap: () => Navigator.of(ctx).pop('camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Gallery (Barcode Photo)'),
+              onTap: () => Navigator.of(ctx).pop('gallery'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.dialpad_outlined),
+              title: const Text('Enter Barcode Number'),
+              onTap: () => Navigator.of(ctx).pop('manual'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (action == null) return;
+
+    String? barcodeValue;
+    try {
+      if (action == 'manual') {
+        if (!mounted) return;
+        barcodeValue = await showDialog<String>(
+          context: context,
+          builder: (_) => const _PromptDialog(
+            title: 'Enter Product Barcode',
+            initialValue: '',
+            labelText: 'EAN / UPC Barcode',
+            hintText: 'e.g. 8901058000085',
+            keyboardType: TextInputType.number,
+          ),
+        );
+        if (barcodeValue == null || barcodeValue.trim().isEmpty) return;
+      } else {
+        final src = action == 'camera' ? ImageSource.camera : ImageSource.gallery;
+        final XFile? picked = await _picker.pickImage(source: src, imageQuality: 85);
+        if (picked == null) return;
+
+        setState(() => _isLoading = true);
+        final barcodes = await _barcodeScanner
+            .processImage(InputImage.fromFile(File(picked.path)));
+        barcodeValue = barcodes
+            .map((b) => b.rawValue?.trim() ?? '')
+            .firstWhere((v) => v.isNotEmpty, orElse: () => '');
+        if (barcodeValue.isEmpty) {
+          if (mounted) _showErrorSnack('No readable barcode found in that photo.');
+          return;
+        }
+      }
+
+      setState(() => _isLoading = true);
+      final result = await lookupOpenFoodFacts(barcodeValue);
+      if (!mounted) return;
+
+      setState(() {
+        _pickedImage = null;
+        _rawOcrText = result.rawSummary;
+        _blockCount = 0;
+        _rebuiltRows = [];
+        _parsed = result.parsed;
+        _ingredientAnalysis = (result.ingredientsText != null &&
+                result.ingredientsText!.isNotEmpty)
+            ? analyzeIngredients('Ingredients: ${result.ingredientsText!}')
+            : null;
+        _showPerServing = false;
+        _activeScanId = null;
+        _activeProductName = result.productName;
+        _activeCreatedAt = null;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Loaded "${result.productName}" (#${result.barcode})'),
+        ),
+      );
+    } catch (e) {
+      if (mounted) _showErrorSnack('$e');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  void _showErrorSnack(String message) {
+    final scheme = Theme.of(context).colorScheme;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message, style: TextStyle(color: scheme.onError)),
+        backgroundColor: scheme.error,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _textRecognizer.close();
+    _barcodeScanner.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Food Label Analyzer'),
+        actions: [
+          if (widget.onLogout != null)
+            IconButton(
+              icon: const Icon(Icons.logout),
+              tooltip: 'Sign out (${widget.username})',
+              onPressed: widget.onLogout,
+            ),
+        ],
+      ),
+      body: SafeArea(
+        child: AnimatedSwitcher(
+          duration: AppDurations.short,
+          child: _selectedNavIndex == 0
+              ? _buildScanTab(context)
+              : _buildHistoryTab(context),
+        ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selectedNavIndex,
+        onDestinationSelected: (index) =>
+            setState(() => _selectedNavIndex = index),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.document_scanner_outlined),
+            selectedIcon: Icon(Icons.document_scanner),
+            label: 'Scan',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.history_outlined),
+            selectedIcon: Icon(Icons.history),
+            label: 'History',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildScanTab(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    return SingleChildScrollView(
+      key: const ValueKey('scan'),
+      padding: const EdgeInsets.all(AppSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: AppSpacing.sm,
+            runSpacing: AppSpacing.xs,
+            children: [
+              Text(
+                _activeProductName ?? 'New Label Scan',
+                style: text.titleMedium?.copyWith(color: scheme.onSurface),
+              ),
+              Chip(
+                avatar: Icon(
+                  Icons.person_outline,
+                  size: 16,
+                  color: scheme.onSecondaryContainer,
+                ),
+                label: Text(
+                  widget.username,
+                  style: text.labelMedium?.copyWith(
+                    color: scheme.onSecondaryContainer,
+                  ),
+                ),
+                backgroundColor: scheme.secondaryContainer,
+                side: BorderSide.none,
+              ),
+            ],
+          ),
+          const SizedBox(height: AppSpacing.md),
+
+          _buildHeroScanCard(context),
+
+          if (_rawOcrText != null) ..._buildResultsArea(context),
+          const SizedBox(height: AppSpacing.xl),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeroScanCard(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final bool stackButtons = MediaQuery.textScalerOf(context).scale(1.0) > 1.35;
+
+    return Card(
+      elevation: 2,
+      color: scheme.surfaceContainerLow,
+      shape: AppTheme.outlinedCardShape(scheme, radius: AppRadii.hero),
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.xl),
+        child: AnimatedSwitcher(
+          duration: AppDurations.short,
+          child: _isLoading
+              ? const Padding(
+                  key: ValueKey('loading'),
+                  padding: EdgeInsets.symmetric(vertical: AppSpacing.xxl),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              : Column(
+                  key: ValueKey(_pickedImage?.path ?? 'empty'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_pickedImage == null) ...[
+                      Center(
+                        child: Container(
+                          padding: const EdgeInsets.all(AppSpacing.lg),
+                          decoration: BoxDecoration(
+                            color: scheme.primaryContainer,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            Icons.document_scanner_outlined,
+                            size: 42,
+                            color: scheme.onPrimaryContainer,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.md),
+                      Text(
+                        'Scan a Food Label',
+                        textAlign: TextAlign.center,
+                        style: text.headlineSmall?.copyWith(
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        'Snap or pick a packet photo, crop tightly to the nutrition table, then analyze.',
+                        textAlign: TextAlign.center,
+                        style: text.bodyMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ] else ...[
+                      Text(
+                        'Cropped Nutrition Table',
+                        style: text.titleSmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.sm),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(AppRadii.md),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 220),
+                          child: Image.file(_pickedImage!, fit: BoxFit.contain),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: AppSpacing.lg),
+                    if (stackButtons) ...[
+                      OutlinedButton.icon(
+                        onPressed: _isLoading
+                            ? null
+                            : () => _pickImage(ImageSource.gallery),
+                        icon: const Icon(Icons.photo_library_outlined),
+                        label: const Text('Gallery'),
+                      ),
+                      const SizedBox(height: AppSpacing.sm),
+                      ElevatedButton.icon(
+                        onPressed: _isLoading
+                            ? null
+                            : () => _pickImage(ImageSource.camera),
+                        icon: const Icon(Icons.camera_alt_outlined),
+                        label: const Text('Camera'),
+                      ),
+                    ] else
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: _isLoading
+                                  ? null
+                                  : () => _pickImage(ImageSource.gallery),
+                              icon: const Icon(Icons.photo_library_outlined),
+                              label: const Text('Gallery'),
+                            ),
+                          ),
+                          const SizedBox(width: AppSpacing.md),
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: _isLoading
+                                  ? null
+                                  : () => _pickImage(ImageSource.camera),
+                              icon: const Icon(Icons.camera_alt_outlined),
+                              label: const Text('Camera'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    const SizedBox(height: AppSpacing.sm),
+                    OutlinedButton.icon(
+                      onPressed:
+                          _isLoading || _isAnalyzing ? null : _scanBarcode,
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('Scan Barcode (Open Food Facts)'),
+                    ),
+                    if (_pickedImage != null) ...[
+                      const SizedBox(height: AppSpacing.md),
+                      FilledButton.icon(
+                        onPressed: _isAnalyzing ? null : _runOcr,
+                        icon: _isAnalyzing
+                            ? SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: scheme.onPrimary,
+                                ),
+                              )
+                            : const Icon(Icons.text_snippet_outlined),
+                        label: Text(
+                          _isAnalyzing ? 'Running OCR...' : 'Analyze Label',
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildResultsArea(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final parsed = _parsed;
+
+    final bool noCoreNutritionFound = parsed != null &&
+        parsed.calories == null &&
+        parsed.protein == null &&
+        parsed.fat == null &&
+        parsed.carbohydrates == null;
+
+    final bool hasMissingFields = parsed != null &&
+        (parsed.calories == null ||
+            parsed.protein == null ||
+            parsed.fat == null ||
+            parsed.saturatedFat == null ||
+            parsed.transFat == null ||
+            parsed.carbohydrates == null ||
+            parsed.sugars == null ||
+            parsed.fibre == null ||
+            parsed.sodium == null);
 
     return [
       if (noCoreNutritionFound) ...[
-        const SizedBox(height: 16),
+        const SizedBox(height: AppSpacing.lg),
+        Card(
+          color: scheme.errorContainer,
+          shape: AppTheme.outlinedCardShape(
+            scheme,
+            borderColor: scheme.error,
+            borderWidth: 1.5,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.lg),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.info_outline, color: scheme.onErrorContainer),
+                const SizedBox(width: AppSpacing.md),
+                Expanded(
+                  child: Text(
+                    "We couldn't find readable nutrition information. Try taking a clearer photo.",
+                    style: text.bodyMedium?.copyWith(
+                      color: scheme.onErrorContainer,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+
+      if (parsed != null) ...[
+        const SizedBox(height: AppSpacing.lg),
+        _buildVerdictCard(context, parsed),
+      ],
+
+      if (_pickedImage != null && hasMissingFields) ...[
+        const SizedBox(height: AppSpacing.md),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _isRunningAi ? null : _runGeminiFallback,
+                icon: _isRunningAi
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.auto_awesome_outlined),
+                label: Text(
+                  _isRunningAi
+                      ? 'Running Gemini Fallback...'
+                      : 'Fill Missing with Gemini (Opt-in)',
+                ),
+              ),
+            ),
+            const SizedBox(width: AppSpacing.sm),
+            IconButton.outlined(
+              onPressed: _isRunningAi ? null : _configureGeminiKey,
+              tooltip: _geminiApiKey == null
+                  ? 'Set Gemini API Key'
+                  : 'Update / Clear Gemini API Key',
+              icon: Icon(
+                _geminiApiKey == null
+                    ? Icons.key_off_outlined
+                    : Icons.key_outlined,
+              ),
+            ),
+          ],
+        ),
+      ],
+
+      if (parsed != null) ...[
+        const SizedBox(height: AppSpacing.lg),
+        _CollapsibleSection(
+          title: 'Observations',
+          subtitle: 'Rule-based alerts per 100 g',
+          initiallyExpanded: true,
+          children: _buildObservationsChildren(context, parsed),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        _CollapsibleSection(
+          title: 'Parsed Nutrition',
+          subtitle: _showPerServing
+              ? 'Per Serving (calculated) • Tap any card to edit per-100 g'
+              : 'Per 100 g • Tap any card to edit',
+          initiallyExpanded: true,
+          children: _buildParsedFieldCards(context, parsed),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        _CollapsibleSection(
+          title: 'Ingredients & Allergens',
+          subtitle: 'Word-boundary allergen match',
+          initiallyExpanded: true,
+          children: _buildIngredientsChildren(context),
+        ),
+      ],
+
+      const SizedBox(height: AppSpacing.md),
+      _CollapsibleSection(
+        title: 'Debug',
+        subtitle:
+            '$_blockCount OCR block${_blockCount == 1 ? '' : 's'} • ${_rebuiltRows.length} row${_rebuiltRows.length == 1 ? '' : 's'}',
+        initiallyExpanded: false,
+        children: _buildDebugChildren(context),
+      ),
+
+      if (parsed != null) ...[
+        const SizedBox(height: AppSpacing.lg),
+        FilledButton.tonalIcon(
+          onPressed: _saveCurrentScan,
+          icon: Icon(
+            _activeScanId == null
+                ? Icons.bookmark_add_outlined
+                : Icons.bookmark_added_outlined,
+          ),
+          label: Text(
+            _activeScanId == null
+                ? 'Save Scan to History'
+                : 'Saved as "${_activeProductName ?? 'Scanned Label'}" (Update)',
+          ),
+        ),
+        const SizedBox(height: AppSpacing.md),
         Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(AppSpacing.md),
           decoration: BoxDecoration(
-            color: Colors.amber.shade50,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: Colors.amber.shade400, width: 1.5),
+            color: scheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: scheme.outlineVariant),
           ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Icon(
                 Icons.info_outline,
-                color: Colors.amber.shade900,
-                size: 24,
+                size: 18,
+                color: scheme.onSurfaceVariant,
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: AppSpacing.sm),
               Expanded(
                 child: Text(
-                  "We couldn't find readable nutrition information. Try taking a clearer photo.",
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.amber.shade900,
-                    height: 1.3,
-                  ),
+                  'Informational only — not medical advice. Always verify values on the physical label.',
+                  style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ),
             ],
           ),
         ),
       ],
-
-      const SizedBox(height: 24),
-
-      // Row with a label and the block count badge.
-      Row(
-        children: [
-          const Text(
-            'Raw OCR Text',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-          ),
-          const Spacer(),
-          // Badge showing the number of text blocks.
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              // Uses the app's primary teal colour.
-              color: Colors.teal.shade100,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            // _blockCount: how many TextBlock objects ML Kit returned.
-            child: Text(
-              '$_blockCount block${_blockCount == 1 ? '' : 's'}',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: Colors.teal.shade800,
-              ),
-            ),
-          ),
-        ],
-      ),
-
-      const SizedBox(height: 8),
-
-      // Scrollable box containing the raw text.
-      // ConstrainedBox limits the height so it does not take over the screen.
-      ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 300),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Colors.grey.shade100,
-            border: Border.all(color: Colors.grey.shade300),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          // SingleChildScrollView makes the text box scrollable vertically.
-          child: SingleChildScrollView(
-            child: SelectableText(
-              // SelectableText lets the user long-press to copy the OCR text.
-              _rawOcrText!,
-              style: const TextStyle(
-                fontFamily: 'monospace', // monospace makes raw text easier to read
-                fontSize: 13,
-              ),
-            ),
-          ),
-        ),
-      ),
-
-      const SizedBox(height: 8),
-      const Text(
-        'Raw OCR dump above — words in ML Kit block order.',
-        textAlign: TextAlign.center,
-        style: TextStyle(color: Colors.grey, fontStyle: FontStyle.italic, fontSize: 12),
-      ),
-
-      // ── Rebuilt rows section ───────────────────────────────────────────
-      if (_rebuiltRows.isNotEmpty) ..._buildRebuiltRowsWidgets(),
-
-      // ── Parsed values section ──────────────────────────────────────────
-      if (_parsed != null) ..._buildParsedValuesWidgets(),
     ];
   }
 
-  // ── Helper: rebuilt rows display ─────────────────────────────────────────
+  Widget _buildVerdictCard(BuildContext context, ParsedLabel parsed) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final summary = summarizeConsumption(parsed);
 
-  /// Shows the bounding-box–sorted rows so we can visually verify the
-  /// row rebuilder is working correctly before trusting the parser output.
-  List<Widget> _buildRebuiltRowsWidgets() {
-    return [
-      const SizedBox(height: 24),
-      const Text(
-        'Rebuilt Rows (sorted by position)',
-        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-      ),
-      const SizedBox(height: 4),
-      const Text(
-        'Each line = one horizontal row rebuilt from bounding boxes.',
-        style: TextStyle(color: Colors.grey, fontSize: 12),
-      ),
-      const SizedBox(height: 8),
+    final (Color bg, Color fg, Color border, IconData icon) =
+        switch (summary.verdict) {
+      ConsumptionVerdict.goodChoice => (
+          scheme.primaryContainer,
+          scheme.onPrimaryContainer,
+          scheme.primary,
+          Icons.verified_outlined,
+        ),
+      ConsumptionVerdict.moderate => (
+          scheme.secondaryContainer,
+          scheme.onSecondaryContainer,
+          scheme.secondary,
+          Icons.balance_outlined,
+        ),
+      ConsumptionVerdict.limitIntake => (
+          scheme.errorContainer,
+          scheme.onErrorContainer,
+          scheme.error,
+          Icons.report_problem_outlined,
+        ),
+      ConsumptionVerdict.needsReview => (
+          scheme.tertiaryContainer,
+          scheme.onTertiaryContainer,
+          scheme.tertiary,
+          Icons.help_outline,
+        ),
+    };
 
-      // ConstrainedBox caps height so the list does not push everything off screen.
-      ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 260),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(12),
+    return Card(
+      color: bg,
+      shape: AppTheme.outlinedCardShape(
+        scheme,
+        borderColor: border,
+        borderWidth: 1.4,
+        radius: AppRadii.hero,
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.lg),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, color: fg, size: 28),
+            const SizedBox(width: AppSpacing.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    summary.headline,
+                    style: text.titleMedium?.copyWith(color: fg),
+                  ),
+                  const SizedBox(height: AppSpacing.xs),
+                  Text(
+                    summary.summaryText,
+                    style: text.bodyMedium?.copyWith(color: fg),
+                  ),
+                  const SizedBox(height: AppSpacing.sm),
+                  Text(
+                    summary.basisNote,
+                    style: text.bodySmall?.copyWith(
+                      color: fg,
+                      fontStyle: FontStyle.italic,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildObservationsChildren(
+      BuildContext context, ParsedLabel parsed) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final observations = evaluateNutritionRules(parsed);
+
+    if (observations.isEmpty) {
+      return [
+        Container(
+          padding: const EdgeInsets.all(AppSpacing.md),
           decoration: BoxDecoration(
-            color: Colors.blue.shade50,
-            border: Border.all(color: Colors.blue.shade200),
-            borderRadius: BorderRadius.circular(8),
+            color: scheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: scheme.outlineVariant),
           ),
-          // ListView.builder renders only the visible rows – efficient for long labels.
-          child: ListView.builder(
-            // shrinkWrap=true lets ListView measure its own height inside the Column.
-            shrinkWrap: true,
-            // NeverScrollableScrollPhysics is used because the OUTER
-            // SingleChildScrollView already handles scrolling.
-            // The ConstrainedBox above provides the bounded height needed.
-            physics: const ClampingScrollPhysics(),
-            itemCount: _rebuiltRows.length,
-            itemBuilder: (context, index) {
-              final row = _rebuiltRows[index];
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 1),
-                child: Row(
+          child: Text(
+            'No high-sugar/sodium/fat flags or protein/fibre highlights triggered.',
+            style: text.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ),
+      ];
+    }
+
+    return observations.map((obs) {
+      final isConcern = obs.severity == ObservationSeverity.concern;
+      final bg = isConcern ? scheme.errorContainer : scheme.primaryContainer;
+      final fg =
+          isConcern ? scheme.onErrorContainer : scheme.onPrimaryContainer;
+      final border = isConcern ? scheme.error : scheme.primary;
+
+      return Padding(
+        padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+        child: Container(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: border),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                isConcern
+                    ? Icons.warning_amber_rounded
+                    : Icons.check_circle_outline,
+                color: fg,
+                size: 22,
+              ),
+              const SizedBox(width: AppSpacing.md),
+              Expanded(
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Row number badge (helpful for debugging)
+                    Text(obs.title, style: text.titleSmall?.copyWith(color: fg)),
+                    const SizedBox(height: AppSpacing.xs / 2),
+                    Text(obs.reason, style: text.bodyMedium?.copyWith(color: fg)),
+                    const SizedBox(height: AppSpacing.xs),
                     Text(
-                      '${index + 1}. ',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: Colors.blue.shade400,
-                        fontWeight: FontWeight.bold,
+                      'Source: ${obs.source}',
+                      style: text.bodySmall?.copyWith(
+                        color: fg,
+                        fontStyle: FontStyle.italic,
                       ),
                     ),
-                    // The rebuilt row text.
-                    Expanded(
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }).toList();
+  }
+
+  List<Widget> _buildParsedFieldCards(BuildContext context, ParsedLabel parsed) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    ParsedLabel copyWith({
+      ParsedField? servingSize,
+      ParsedField? calories,
+      ParsedField? protein,
+      ParsedField? fat,
+      ParsedField? saturatedFat,
+      ParsedField? transFat,
+      ParsedField? carbohydrates,
+      ParsedField? sugars,
+      ParsedField? fibre,
+      ParsedField? sodium,
+      bool setServing = false,
+      bool setCal = false,
+      bool setPro = false,
+      bool setFat = false,
+      bool setSat = false,
+      bool setTrans = false,
+      bool setCarbs = false,
+      bool setSugars = false,
+      bool setFibre = false,
+      bool setSodium = false,
+    }) {
+      return ParsedLabel(
+        servingSize: setServing ? servingSize : parsed.servingSize,
+        calories: setCal ? calories : parsed.calories,
+        protein: setPro ? protein : parsed.protein,
+        fat: setFat ? fat : parsed.fat,
+        saturatedFat: setSat ? saturatedFat : parsed.saturatedFat,
+        transFat: setTrans ? transFat : parsed.transFat,
+        carbohydrates: setCarbs ? carbohydrates : parsed.carbohydrates,
+        sugars: setSugars ? sugars : parsed.sugars,
+        fibre: setFibre ? fibre : parsed.fibre,
+        sodium: setSodium ? sodium : parsed.sodium,
+      );
+    }
+
+    final specs = [
+      (
+        'Calories / Energy',
+        Icons.local_fire_department_outlined,
+        parsed.calories,
+        'kcal',
+        (ParsedField? f) => copyWith(calories: f, setCal: true),
+      ),
+      (
+        'Protein',
+        Icons.fitness_center_outlined,
+        parsed.protein,
+        'g',
+        (ParsedField? f) => copyWith(protein: f, setPro: true),
+      ),
+      (
+        'Total Fat',
+        Icons.opacity_outlined,
+        parsed.fat,
+        'g',
+        (ParsedField? f) => copyWith(fat: f, setFat: true),
+      ),
+      (
+        'Saturated Fat',
+        Icons.water_drop_outlined,
+        parsed.saturatedFat,
+        'g',
+        (ParsedField? f) => copyWith(saturatedFat: f, setSat: true),
+      ),
+      (
+        'Trans Fat',
+        Icons.remove_circle_outline,
+        parsed.transFat,
+        'g',
+        (ParsedField? f) => copyWith(transFat: f, setTrans: true),
+      ),
+      (
+        'Carbohydrates',
+        Icons.grain_outlined,
+        parsed.carbohydrates,
+        'g',
+        (ParsedField? f) => copyWith(carbohydrates: f, setCarbs: true),
+      ),
+      (
+        'Total Sugars',
+        Icons.cookie_outlined,
+        parsed.sugars,
+        'g',
+        (ParsedField? f) => copyWith(sugars: f, setSugars: true),
+      ),
+      (
+        'Dietary Fibre',
+        Icons.eco_outlined,
+        parsed.fibre,
+        'g',
+        (ParsedField? f) => copyWith(fibre: f, setFibre: true),
+      ),
+      (
+        'Sodium',
+        Icons.soup_kitchen_outlined,
+        parsed.sodium,
+        'mg',
+        (ParsedField? f) => copyWith(sodium: f, setSodium: true),
+      ),
+    ];
+
+    final bool hasValidServing = parsed.servingSize != null &&
+        scaleFieldForServing(
+              const ParsedField(value: '100', unit: 'g', source: ''),
+              parsed.servingSize,
+            ) !=
+            null;
+
+    return [
+      SegmentedButton<bool>(
+        segments: [
+          const ButtonSegment<bool>(
+            value: false,
+            label: Text('Per 100 g'),
+          ),
+          ButtonSegment<bool>(
+            value: true,
+            label: Text(
+              parsed.servingSize != null
+                  ? 'Per Serving (${parsed.servingSize!.value} ${parsed.servingSize!.unit})'
+                  : 'Per Serving',
+            ),
+          ),
+        ],
+        selected: {_showPerServing},
+        onSelectionChanged: (set) => setState(() => _showPerServing = set.first),
+      ),
+      const SizedBox(height: AppSpacing.sm),
+      _parsedFieldCard(
+        label: 'Serving Size',
+        icon: Icons.scale_outlined,
+        field: parsed.servingSize,
+        onTap: () => _editField(
+          label: 'Serving Size',
+          defaultUnit: 'g',
+          current: parsed.servingSize,
+          applyEdit: (f) => copyWith(servingSize: f, setServing: true),
+        ),
+      ),
+      if (_showPerServing && !hasValidServing) ...[
+        const SizedBox(height: AppSpacing.sm),
+        Container(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          decoration: BoxDecoration(
+            color: scheme.tertiaryContainer,
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: scheme.tertiary),
+          ),
+          child: Text(
+            'Tap "Serving Size" above to enter grams or ml and calculate per-serving values.',
+            style: text.bodySmall?.copyWith(color: scheme.onTertiaryContainer),
+          ),
+        ),
+      ],
+      const SizedBox(height: AppSpacing.sm),
+      for (int i = 0; i < specs.length; i++) ...[
+        _parsedFieldCard(
+          label: specs[i].$1,
+          icon: specs[i].$2,
+          field: _showPerServing && hasValidServing
+              ? scaleFieldForServing(specs[i].$3, parsed.servingSize)
+              : specs[i].$3,
+          onTap: () => _editField(
+            label: specs[i].$1,
+            defaultUnit: specs[i].$4,
+            current: specs[i].$3,
+            applyEdit: specs[i].$5,
+          ),
+        ),
+        if (i < specs.length - 1) const SizedBox(height: AppSpacing.sm),
+      ],
+    ];
+  }
+
+  Widget _parsedFieldCard({
+    required String label,
+    required IconData icon,
+    required ParsedField? field,
+    required VoidCallback onTap,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    final bool found = field != null;
+    final bool needsReview = field?.needsReview ?? false;
+    final bool isEdited = field?.isEdited ?? false;
+    final bool isCalculated = field?.isCalculated ?? false;
+
+    final Color bg = needsReview
+        ? scheme.errorContainer
+        : found
+            ? scheme.surface
+            : scheme.surfaceContainer;
+    final Color border = needsReview ? scheme.error : scheme.outlineVariant;
+    final Color iconColor = needsReview
+        ? scheme.onErrorContainer
+        : found
+            ? scheme.primary
+            : scheme.onSurfaceVariant;
+    final Color primaryText =
+        needsReview ? scheme.onErrorContainer : scheme.onSurface;
+    final Color secondaryText =
+        needsReview ? scheme.onErrorContainer : scheme.onSurfaceVariant;
+
+    return Card(
+      elevation: found ? 1 : 0,
+      color: bg,
+      shape: AppTheme.outlinedCardShape(
+        scheme,
+        borderColor: border,
+        borderWidth: needsReview ? 1.5 : 1.0,
+        radius: AppRadii.md,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(
+                  needsReview ? Icons.warning_amber_rounded : icon,
+                  color: iconColor,
+                  size: 24,
+                ),
+              ),
+              const SizedBox(width: AppSpacing.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: double.infinity,
+                      child: Wrap(
+                        spacing: AppSpacing.xs,
+                        runSpacing: AppSpacing.xs,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            label,
+                            style: text.titleSmall?.copyWith(color: secondaryText),
+                          ),
+                          Wrap(
+                            spacing: AppSpacing.xs,
+                            runSpacing: AppSpacing.xs,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              if (isCalculated)
+                                _badgeChip(
+                                  context,
+                                  icon: Icons.calculate_outlined,
+                                  label: 'CALCULATED',
+                                  bg: scheme.tertiaryContainer,
+                                  fg: scheme.onTertiaryContainer,
+                                  border: scheme.tertiary,
+                                ),
+                              if (isEdited)
+                                _badgeChip(
+                                  context,
+                                  icon: Icons.check,
+                                  label: 'EDITED',
+                                  bg: scheme.secondaryContainer,
+                                  fg: scheme.onSecondaryContainer,
+                                  border: scheme.secondary,
+                                ),
+                              if (needsReview)
+                                _badgeChip(
+                                  context,
+                                  icon: Icons.warning_amber_rounded,
+                                  label: 'NEEDS REVIEW',
+                                  bg: scheme.surface,
+                                  fg: scheme.error,
+                                  border: scheme.error,
+                                ),
+                              Icon(
+                                Icons.edit_outlined,
+                                size: 16,
+                                color: secondaryText,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: AppSpacing.xs),
+                    if (found) ...[
+                      Text(
+                        '${field.value} ${field.unit}'.trim(),
+                        style: text.headlineSmall?.copyWith(color: primaryText),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'From: "${field.source}"',
+                        style: text.bodySmall?.copyWith(
+                          color: secondaryText,
+                          fontStyle: FontStyle.italic,
+                        ),
+                      ),
+                      if (needsReview && field.reviewNote != null) ...[
+                        const SizedBox(height: AppSpacing.sm),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(AppSpacing.sm),
+                          decoration: BoxDecoration(
+                            color: scheme.surface,
+                            borderRadius: BorderRadius.circular(AppRadii.sm),
+                            border: Border.all(color: scheme.error),
+                          ),
+                          child: Text(
+                            field.reviewNote!,
+                            style: text.bodySmall?.copyWith(
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ] else
+                      Text(
+                        'not found (tap to enter)',
+                        style: text.bodyLarge?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontStyle: FontStyle.italic,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _badgeChip(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required Color bg,
+    required Color fg,
+    required Color border,
+  }) {
+    final text = Theme.of(context).textTheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpacing.sm,
+        vertical: 2,
+      ),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(AppRadii.sm),
+        border: Border.all(color: border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 12, color: fg),
+          const SizedBox(width: AppSpacing.xs),
+          Text(label, style: text.labelSmall?.copyWith(color: fg)),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildIngredientsChildren(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final analysis = _ingredientAnalysis;
+
+    return [
+      Align(
+        alignment: Alignment.centerLeft,
+        child: OutlinedButton.icon(
+          onPressed:
+              _isLoading || _isAnalyzing ? null : _scanIngredientsPhoto,
+          icon: const Icon(Icons.document_scanner_outlined, size: 18),
+          label: const Text('Scan Ingredients Photo'),
+        ),
+      ),
+      const SizedBox(height: AppSpacing.sm),
+      if (analysis == null || analysis.ingredientText.isEmpty)
+        Container(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainer,
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Text(
+            'No ingredient text found in this crop. Tap "Scan Ingredients Photo" to scan the ingredient list.',
+            style: text.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        )
+      else ...[
+        if (!analysis.foundExplicitHeader)
+          Padding(
+            padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+            child: Text(
+              'No "Ingredients:" header detected — scanned full OCR text.',
+              style: text.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+          ),
+        if (analysis.allergens.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            decoration: BoxDecoration(
+              color: scheme.primaryContainer,
+              borderRadius: BorderRadius.circular(AppRadii.md),
+              border: Border.all(color: scheme.primary),
+            ),
+            child: Text(
+              'No common listed allergens matched. Always read the full package text below.',
+              style: text.bodySmall?.copyWith(color: scheme.onPrimaryContainer),
+            ),
+          )
+        else
+          Wrap(
+            spacing: AppSpacing.sm,
+            runSpacing: AppSpacing.sm,
+            children: analysis.allergens.map((match) {
+              return Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AppSpacing.md,
+                  vertical: AppSpacing.xs + 2,
+                ),
+                decoration: BoxDecoration(
+                  color: scheme.errorContainer,
+                  borderRadius: BorderRadius.circular(AppRadii.sm),
+                  border: Border.all(color: scheme.error),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      size: 14,
+                      color: scheme.onErrorContainer,
+                    ),
+                    const SizedBox(width: AppSpacing.xs),
+                    Flexible(
                       child: Text(
-                        row.text,
-                        style: const TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: 12,
+                        '${match.category}: ${match.matchedTerms.join(", ")}',
+                        style: text.labelMedium?.copyWith(
+                          color: scheme.onErrorContainer,
                         ),
                       ),
                     ),
                   ],
                 ),
               );
-            },
+            }).toList(),
           ),
-        ),
-      ),
-    ];
-  }
-
-  // ── Helper: parsed values display ────────────────────────────────────────
-
-  /// Shows each parsed nutrition field as a labelled card.
-  /// If a field is null (not found), shows "not found" in grey — never a blank.
-  List<Widget> _buildParsedValuesWidgets() {
-    final parsed = _parsed!; // safe: only called when _parsed != null
-
-    return [
-      const SizedBox(height: 24),
-      const Text(
-        'Parsed Values (per 100 g)',
-        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-      ),
-      const SizedBox(height: 4),
-      const Text(
-        'Extracted by deterministic label-anchored regex — no guessing.',
-        style: TextStyle(color: Colors.grey, fontSize: 12),
-      ),
-      const SizedBox(height: 12),
-
-      // Energy / Calories
-      _parsedFieldCard(
-        label: 'Calories / Energy',
-        icon: Icons.local_fire_department_outlined,
-        field: parsed.calories,
-      ),
-      const SizedBox(height: 8),
-
-      // Protein
-      _parsedFieldCard(
-        label: 'Protein',
-        icon: Icons.fitness_center_outlined,
-        field: parsed.protein,
-      ),
-      const SizedBox(height: 8),
-
-      // Total Fat
-      _parsedFieldCard(
-        label: 'Total Fat',
-        icon: Icons.opacity_outlined,
-        field: parsed.fat,
-      ),
-      const SizedBox(height: 8),
-
-      // Saturated Fat
-      _parsedFieldCard(
-        label: 'Saturated Fat',
-        icon: Icons.water_drop_outlined,
-        field: parsed.saturatedFat,
-      ),
-      const SizedBox(height: 8),
-
-      // Trans Fat
-      _parsedFieldCard(
-        label: 'Trans Fat',
-        icon: Icons.remove_circle_outline,
-        field: parsed.transFat,
-      ),
-      const SizedBox(height: 8),
-
-      // Carbohydrates
-      _parsedFieldCard(
-        label: 'Carbohydrates',
-        icon: Icons.grain_outlined,
-        field: parsed.carbohydrates,
-      ),
-      const SizedBox(height: 8),
-
-      // Total Sugars
-      _parsedFieldCard(
-        label: 'Total Sugars',
-        icon: Icons.cookie_outlined,
-        field: parsed.sugars,
-      ),
-      const SizedBox(height: 8),
-
-      // Dietary Fibre
-      _parsedFieldCard(
-        label: 'Dietary Fibre',
-        icon: Icons.eco_outlined,
-        field: parsed.fibre,
-      ),
-      const SizedBox(height: 8),
-
-      // Sodium
-      _parsedFieldCard(
-        label: 'Sodium',
-        icon: Icons.soup_kitchen_outlined,
-        field: parsed.sodium,
-      ),
-
-      const SizedBox(height: 8),
-      const Text(
-        'Missing fields are displayed as "not found". Flagged values require review.',
-        textAlign: TextAlign.center,
-        style: TextStyle(color: Colors.grey, fontStyle: FontStyle.italic, fontSize: 12),
-      ),
-    ];
-  }
-
-  /// Builds one card for a single parsed nutrition field.
-  ///
-  /// [label] – human-readable field name  (e.g. "Calories / Energy")
-  /// [icon]  – Material icon to show on the left
-  /// [field] – the ParsedField result, or null if not found
-  Widget _parsedFieldCard({
-    required String label,
-    required IconData icon,
-    required ParsedField? field,
-  }) {
-    final bool found = field != null;
-    final bool needsReview = field?.needsReview ?? false;
-
-    Color cardBg = Colors.grey.shade100;
-    Color cardBorder = Colors.grey.shade300;
-    Color iconColor = Colors.grey;
-
-    if (found) {
-      if (needsReview) {
-        cardBg = const Color(0xFFFFF8E1); // Warm amber
-        cardBorder = Colors.orange.shade400;
-        iconColor = Colors.orange.shade800;
-      } else {
-        cardBg = Colors.teal.shade50;
-        cardBorder = Colors.teal.shade200;
-        iconColor = Colors.teal;
-      }
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        color: cardBg,
-        border: Border.all(
-          color: cardBorder,
-          width: needsReview ? 1.5 : 1.0,
-        ),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Icon on the left
-          Padding(
-            padding: const EdgeInsets.only(top: 4.0),
-            child: Icon(
-              needsReview ? Icons.warning_amber_rounded : icon,
-              color: iconColor,
-              size: 28,
+        const SizedBox(height: AppSpacing.sm),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 150),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(AppSpacing.md),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(AppRadii.md),
+              border: Border.all(color: scheme.outlineVariant),
+            ),
+            child: SingleChildScrollView(
+              child: SelectableText(
+                analysis.ingredientText,
+                style: text.bodySmall?.copyWith(color: scheme.onSurface),
+              ),
             ),
           ),
-          const SizedBox(width: 12),
+        ),
+      ],
+    ];
+  }
 
-          // Content column
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Header row: Field label + Review badge (if flagged)
-                Row(
-                  children: [
-                    Text(
-                      label,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: Colors.black54,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const Spacer(),
-                    if (needsReview)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: Colors.orange.shade100,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: Colors.orange.shade400),
-                        ),
-                        child: Text(
-                          'NEEDS REVIEW',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.orange.shade900,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 2),
+  List<Widget> _buildDebugChildren(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
 
-                if (found) ...[
-                  // The value and unit (e.g. "250 kcal")
-                  Text(
-                    '${field.value} ${field.unit}'.trim(),
-                    style: TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
-                      color: needsReview ? Colors.orange.shade900 : Colors.black87,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  // Source line
-                  Text(
-                    'From: "${field.source}"',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: Colors.grey,
-                      fontStyle: FontStyle.italic,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-
-                  // Review explanation note if review is needed
-                  if (needsReview && field.reviewNote != null) ...[
-                    const SizedBox(height: 6),
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.orange.shade50,
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: Colors.orange.shade200),
-                      ),
-                      child: Text(
-                        field.reviewNote!,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.orange.shade900,
-                          height: 1.3,
-                        ),
-                      ),
-                    ),
-                  ],
-                ] else ...[
-                  const Text(
-                    'not found',
-                    style: TextStyle(
-                      fontSize: 16,
-                      color: Colors.grey,
-                      fontStyle: FontStyle.italic,
-                    ),
-                  ),
-                ],
-              ],
+    return [
+      Wrap(
+        spacing: AppSpacing.sm,
+        runSpacing: AppSpacing.xs,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            'Raw OCR Text',
+            style: text.titleSmall?.copyWith(color: scheme.onSurface),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppSpacing.sm,
+              vertical: AppSpacing.xs,
+            ),
+            decoration: BoxDecoration(
+              color: scheme.secondaryContainer,
+              borderRadius: BorderRadius.circular(AppRadii.sm),
+            ),
+            child: Text(
+              '$_blockCount block${_blockCount == 1 ? '' : 's'}',
+              style: text.labelMedium?.copyWith(
+                color: scheme.onSecondaryContainer,
+              ),
             ),
           ),
         ],
       ),
-    );
-  }
-
-  // ── Lifecycle ────────────────────────────────────────────────────────────
-
-  @override
-  void dispose() {
-    // dispose() is called when this screen is removed from the widget tree.
-    // We MUST close the TextRecognizer to free ML Kit resources.
-    _textRecognizer.close();
-    super.dispose();
-  }
-
-  // ── Build ────────────────────────────────────────────────────────────────
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      // ── App Bar ───────────────────────────────────────────────────────────
-      appBar: AppBar(
-        title: const Text('Food Label Analyzer'),
-        centerTitle: true,
-        elevation: 1,
-      ),
-
-      // ── Body ─────────────────────────────────────────────────────────────
-      body: SingleChildScrollView(
-        // SingleChildScrollView lets the page scroll if the image is tall.
-        padding: const EdgeInsets.all(24.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // ── Header icon + text ──────────────────────────────────────
-            const SizedBox(height: 16),
-            Icon(
-              Icons.document_scanner_outlined,
-              size: 72,
-              color: Theme.of(context).colorScheme.primary,
+      const SizedBox(height: AppSpacing.sm),
+      ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 240),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(AppSpacing.md),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: SingleChildScrollView(
+            child: SelectableText(
+              _rawOcrText ?? '',
+              style: text.bodySmall?.copyWith(
+                fontFamily: 'monospace',
+                color: scheme.onSurface,
+              ),
             ),
-            const SizedBox(height: 12),
-            Text(
-              'Scan a Food Label',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
-                  ),
-            ),
-            const SizedBox(height: 6),
-            const Text(
-              'Take a photo or pick one from your gallery.',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.grey),
-            ),
-
-            const SizedBox(height: 32),
-
-            // ── Buttons row ─────────────────────────────────────────────
-            // Row places the two buttons side by side.
-            Row(
-              children: [
-                // Expanded makes each button fill half the row width.
-                Expanded(
-                  child: ElevatedButton.icon(
-                    // Tapping this calls _pickImage with the gallery source.
-                    onPressed: _isLoading
-                        ? null // Disable button while loading
-                        : () => _pickImage(ImageSource.gallery),
-                    icon: const Icon(Icons.photo_library_outlined),
-                    label: const Text('Gallery'),
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      textStyle: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-
-                // Gap between the two buttons
-                const SizedBox(width: 16),
-
-                Expanded(
-                  child: ElevatedButton.icon(
-                    // Tapping this calls _pickImage with the camera source.
-                    onPressed: _isLoading
-                        ? null // Disable button while loading
-                        : () => _pickImage(ImageSource.camera),
-                    icon: const Icon(Icons.camera_alt_outlined),
-                    label: const Text('Camera'),
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      textStyle: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 32),
-
-            // ── Image area ──────────────────────────────────────────────
-            // Show a spinner, the picked image, or a placeholder depending
-            // on the current state.
-            _isLoading
-                // While loading: spinning circle in the centre
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(40.0),
-                      child: CircularProgressIndicator(),
-                    ),
-                  )
-                : _pickedImage != null
-                    // Image chosen: display it with a rounded border
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          const Text(
-                            'Chosen Image',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          ClipRRect(
-                            // ClipRRect rounds the image corners by 12 px.
-                            borderRadius: BorderRadius.circular(12),
-                            child: Image.file(
-                              // Image.file() displays a File object as an image.
-                              _pickedImage!,
-                              fit: BoxFit.contain,
-                            ),
-                          ),
-                          const SizedBox(height: 16),
-
-                          // ── Analyze button ──────────────────────────────
-                          // Only shown when an image is loaded.
-                          // Disabled (_isAnalyzing check) while OCR is running.
-                          SizedBox(
-                            width: double.infinity,
-                            child: FilledButton.icon(
-                              onPressed: _isAnalyzing ? null : _runOcr,
-                              icon: _isAnalyzing
-                                  // Tiny spinner inside the button while OCR runs.
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: Colors.white,
-                                      ),
-                                    )
-                                  : const Icon(Icons.text_snippet_outlined),
-                              label: Text(
-                                _isAnalyzing ? 'Running OCR...' : 'Analyze Label',
-                              ),
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(vertical: 14),
-                                textStyle: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ),
-
-                          // ── OCR results ──────────────────────────────────
-                          // _buildOcrResultWidgets() returns the raw-text box.
-                          // The spread operator (...) inserts all those widgets
-                          // into this Column as if they were listed here directly.
-                          if (_rawOcrText != null) ..._buildOcrResultWidgets(),
-                        ],
-                      )
-                    // No image yet: placeholder box
-                    : Container(
-                        height: 220,
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: Colors.grey.shade300,
-                            width: 2,
-                          ),
-                          borderRadius: BorderRadius.circular(12),
-                          color: Colors.grey.shade50,
-                        ),
-                        child: const Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.image_outlined,
-                              size: 56,
-                              color: Colors.grey,
-                            ),
-                            SizedBox(height: 8),
-                            Text(
-                              'No image selected yet',
-                              style: TextStyle(color: Colors.grey),
-                            ),
-                          ],
-                        ),
-                      ),
-          ],
+          ),
         ),
+      ),
+      const SizedBox(height: AppSpacing.lg),
+      Text(
+        'Rebuilt Rows (${_rebuiltRows.length})',
+        style: text.titleSmall?.copyWith(color: scheme.onSurface),
+      ),
+      const SizedBox(height: AppSpacing.xs),
+      if (_rebuiltRows.isEmpty)
+        Text(
+          'No rebuilt rows (loaded from history or no words detected).',
+          style: text.bodySmall?.copyWith(
+            color: scheme.onSurfaceVariant,
+            fontStyle: FontStyle.italic,
+          ),
+        )
+      else
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 240),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(AppSpacing.md),
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(AppRadii.md),
+              border: Border.all(color: scheme.outlineVariant),
+            ),
+            child: ListView.builder(
+              shrinkWrap: true,
+              physics: const ClampingScrollPhysics(),
+              itemCount: _rebuiltRows.length,
+              itemBuilder: (context, index) {
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${index + 1}. ',
+                        style: text.labelSmall?.copyWith(color: scheme.primary),
+                      ),
+                      Expanded(
+                        child: Text(
+                          _rebuiltRows[index].text,
+                          style: text.bodySmall?.copyWith(
+                            fontFamily: 'monospace',
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+    ];
+  }
+
+  Widget _buildHistoryTab(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    return SingleChildScrollView(
+      key: const ValueKey('history'),
+      padding: const EdgeInsets.all(AppSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: AppSpacing.sm,
+            runSpacing: AppSpacing.sm,
+            children: [
+              Text(
+                'Saved History (${_history.length})',
+                style: text.titleLarge?.copyWith(color: scheme.onSurface),
+              ),
+              if (_history.length >= 2)
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => CompareScreen(records: _history),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.compare_arrows, size: 18),
+                  label: const Text('Compare'),
+                ),
+            ],
+          ),
+          const SizedBox(height: AppSpacing.md),
+          if (_history.isEmpty)
+            Card(
+              color: scheme.surfaceContainerLow,
+              shape: AppTheme.outlinedCardShape(scheme, radius: AppRadii.hero),
+              child: Padding(
+                padding: const EdgeInsets.all(AppSpacing.xl),
+                child: Column(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(AppSpacing.lg),
+                      decoration: BoxDecoration(
+                        color: scheme.secondaryContainer,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.history_outlined,
+                        size: 36,
+                        color: scheme.onSecondaryContainer,
+                      ),
+                    ),
+                    const SizedBox(height: AppSpacing.md),
+                    Text(
+                      'No Saved Scans Yet',
+                      style: text.titleMedium?.copyWith(color: scheme.onSurface),
+                    ),
+                    const SizedBox(height: AppSpacing.xs),
+                    Text(
+                      'Analyze a label in the Scan tab and tap "Save Scan to History".',
+                      textAlign: TextAlign.center,
+                      style: text.bodyMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else
+            ..._history.map((record) {
+              final cal = record.parsed.calories;
+              final pro = record.parsed.protein;
+              final calText = cal != null ? '${cal.value} ${cal.unit}' : '-';
+              final proText = pro != null ? '${pro.value} ${pro.unit}' : '-';
+              final reviews = record.parsed.reviewCount;
+              final dt = record.createdAt.toLocal();
+              final dateStr =
+                  '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} '
+                  '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+              return Padding(
+                padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+                child: Card(
+                  color: _activeScanId == record.id
+                      ? scheme.primaryContainer
+                      : scheme.surfaceContainerLow,
+                  child: ListTile(
+                    leading: Icon(
+                      reviews > 0
+                          ? Icons.warning_amber_rounded
+                          : Icons.receipt_long_outlined,
+                      color: reviews > 0 ? scheme.error : scheme.primary,
+                    ),
+                    title: Text(
+                      record.productName,
+                      style: text.titleSmall?.copyWith(color: scheme.onSurface),
+                    ),
+                    subtitle: Text(
+                      '$dateStr • Energy: $calText • Protein: $proText'
+                      '${reviews > 0 ? ' • $reviews flag${reviews == 1 ? '' : 's'}' : ''}',
+                      style: text.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      tooltip: 'Delete scan',
+                      onPressed: () => _deleteHistoryRecord(record),
+                    ),
+                    onTap: () => _loadHistoryRecord(record),
+                  ),
+                ),
+              );
+            }),
+        ],
       ),
     );
   }
 }
 
+/// Collapsible Material 3 section with short (< 300 ms) expand/collapse animation.
+class _CollapsibleSection extends StatefulWidget {
+  final String title;
+  final String subtitle;
+  final bool initiallyExpanded;
+  final List<Widget> children;
 
+  const _CollapsibleSection({
+    required this.title,
+    required this.subtitle,
+    required this.initiallyExpanded,
+    required this.children,
+  });
+
+  @override
+  State<_CollapsibleSection> createState() => _CollapsibleSectionState();
+}
+
+class _CollapsibleSectionState extends State<_CollapsibleSection> {
+  late bool _expanded;
+
+  @override
+  void initState() {
+    super.initState();
+    _expanded = widget.initiallyExpanded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    return Card(
+      color: scheme.surfaceContainerLow,
+      shape: AppTheme.outlinedCardShape(scheme),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.lg,
+                vertical: AppSpacing.md,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.title,
+                          style: text.titleMedium?.copyWith(
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          widget.subtitle,
+                          style: text.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: AppSpacing.sm),
+                  AnimatedRotation(
+                    turns: _expanded ? 0.5 : 0.0,
+                    duration: AppDurations.short,
+                    child: Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          AnimatedCrossFade(
+            firstChild: const SizedBox(width: double.infinity),
+            secondChild: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                AppSpacing.md,
+                0,
+                AppSpacing.md,
+                AppSpacing.md,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: widget.children,
+              ),
+            ),
+            crossFadeState: _expanded
+                ? CrossFadeState.showSecond
+                : CrossFadeState.showFirst,
+            duration: AppDurations.short,
+            sizeCurve: Curves.easeInOut,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Reusable text-input dialog that disposes its [TextEditingController] safely
+/// after the closing route animation completes.
+class _PromptDialog extends StatefulWidget {
+  final String title;
+  final String initialValue;
+  final String labelText;
+  final String hintText;
+  final TextInputType keyboardType;
+  final TextCapitalization textCapitalization;
+  final String? helperFooter;
+  final String? Function(String trimmed)? validator;
+
+  const _PromptDialog({
+    required this.title,
+    required this.initialValue,
+    required this.labelText,
+    required this.hintText,
+    this.keyboardType = TextInputType.text,
+    this.textCapitalization = TextCapitalization.none,
+    this.helperFooter,
+    this.validator,
+  });
+
+  @override
+  State<_PromptDialog> createState() => _PromptDialogState();
+}
+
+class _PromptDialogState extends State<_PromptDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            keyboardType: widget.keyboardType,
+            textCapitalization: widget.textCapitalization,
+            decoration: InputDecoration(
+              labelText: widget.labelText,
+              hintText: widget.hintText,
+              errorText: _errorText,
+            ),
+          ),
+          if (widget.helperFooter != null) ...[
+            const SizedBox(height: AppSpacing.sm),
+            Text(
+              widget.helperFooter!,
+              style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final raw = _controller.text.trim();
+            final err = widget.validator?.call(raw);
+            if (err != null) {
+              setState(() => _errorText = err);
+              return;
+            }
+            Navigator.of(context).pop(raw);
+          },
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}

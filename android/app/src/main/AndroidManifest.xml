@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- CAMERA permission: lets the app open the phone camera to take a photo -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- INTERNET permission: only used when user explicitly runs optional Gemini fallback -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:label="food_label_analyzer"
         android:name="${applicationName}"

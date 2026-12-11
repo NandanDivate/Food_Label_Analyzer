@@ -11,7 +11,9 @@ App explains what the label says. App never invents numbers.
 - Google ML Kit Text Recognition (on-device OCR, Latin script / English labels)
 - image_picker (camera + gallery)
 - sqflite or Hive (local history)
-- NO backend, NO Firebase, NO login, NO OpenCV, NO LLM
+- NO backend, NO Firebase, NO OpenCV
+- Optional local-only SQLite demo login allowed (no server/cloud auth)
+- Optional opt-in Gemini API fallback allowed only when deterministic OCR misses fields (user-supplied key, strictly grounded, flagged "needs review")
 
 ## Scope (MVP)
 1. Home screen: Scan button + history list.
